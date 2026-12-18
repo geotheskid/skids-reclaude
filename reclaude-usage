@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# #1 Skids ReClaude usage bar. Claude Code runs this as its status line: it
+# sends session info as JSON on stdin (including your 5-hour and weekly plan
+# limits) and shows whatever this prints under the prompt. ReClaude asks for
+# a re-run every 60 seconds, so the "per minute" figures stay current.
+#
+# Samples are kept in a tiny file so the burn rate (% used per minute) can be
+# worked out. Needs jq.
+
+set -u
+input="$(cat)"
+now="$(date +%s)"
+
+# One jq call pulls everything: five_used five_reset week_used week_reset
+read -r five five_at week week_at < <(jq -r '
+  [ (.rate_limits.five_hour.used_percentage // "-"),
+    (.rate_limits.five_hour.resets_at       // "-"),
+    (.rate_limits.seven_day.used_percentage // "-"),
+    (.rate_limits.seven_day.resets_at       // "-") ] | @tsv' <<<"$input" 2>/dev/null || echo "- - - -")
+
+dim=$'\e[2m'; bold=$'\e[1m'; reset=$'\e[0m'
+green=$'\e[38;5;114m'; yellow=$'\e[38;5;221m'; red=$'\e[38;5;203m'; lav=$'\e[38;5;183m'
+
+if [ "$five" = "-" ] && [ "$week" = "-" ]; then
+    echo "${lav}☾${reset} ${dim}Usage appears after Claude's first reply (Pro, Max and Ultra plans).${reset}"
+    exit 0
+fi
+
+# --- burn rate: keep the last 15 minutes of samples --------------------------
+state="${XDG_RUNTIME_DIR:-/tmp}/reclaude-usage-$(id -u)"
+{ [ -f "$state" ] && awk -v cut=$((now - 900)) '$1 >= cut' "$state"; echo "$now $five $week"; } > "$state.new" 2>/dev/null
+mv -f "$state.new" "$state" 2>/dev/null
+
+# Rate per minute from the newest sample at least 50 s old (falls back to the
+# oldest one we have). Windows that reset in between are skipped (usage drops).
+rate() { # column: 2 = 5-hour, 3 = weekly
+    awk -v now="$now" -v col="$1" '
+        { t[NR] = $1; v[NR] = $col }
+        END {
+            cur = v[NR]; if (cur == "-" || NR < 2) { print "-"; exit }
+            pick = 0
+            for (i = NR - 1; i >= 1; i--) if (now - t[i] >= 50) { pick = i; break }
+            if (!pick) pick = 1
+            if (v[pick] == "-" || now - t[pick] < 20 || cur < v[pick]) { print "-"; exit }
+            printf "%.2f", (cur - v[pick]) * 60 / (now - t[pick])
+        }' "$state"
+}
+
+until_text() { # epoch -> "2h 14m" / "3d 4h"
+    local s=$(( $1 - now ))
+    [ "$s" -lt 0 ] && s=0
+    local d=$((s / 86400)) h=$((s % 86400 / 3600)) m=$((s % 3600 / 60))
+    if [ "$d" -gt 0 ]; then echo "${d}d ${h}h"
+    elif [ "$h" -gt 0 ]; then echo "${h}h ${m}m"
+    else echo "${m}m"; fi
+}
+
+bar() { # percent -> colored 10-block bar
+    local p=${1%.*} filled i out="" color
+    [ "$p" -gt 100 ] 2>/dev/null && p=100
+    filled=$(( (p + 5) / 10 ))
+    if   [ "$p" -ge 90 ]; then color=$red
+    elif [ "$p" -ge 70 ]; then color=$yellow
+    else color=$green; fi
+    for ((i = 0; i < 10; i++)); do
+        if [ "$i" -lt "$filled" ]; then out+="▰"; else out+="▱"; fi
+    done
+    echo "${color}${out}${reset}"
+}
+
+line() { # label used resets_at rate
+    local label=$1 used=$2 at=$3 r=$4 left speed eta=""
+    if [ "$used" = "-" ]; then return; fi
+    left=$(awk -v u="$used" 'BEGIN { l = 100 - u; if (l < 0) l = 0; printf "%.0f", l }')
+    used_i=$(awk -v u="$used" 'BEGIN { printf "%.0f", u }')
+    if [ "$r" = "-" ]; then
+        speed="${dim}measuring…${reset}"
+    elif awk -v r="$r" 'BEGIN { exit !(r < 0.005) }'; then
+        speed="${dim}+0%/min (idle)${reset}"
+    else
+        speed="${bold}+$(awk -v r="$r" 'BEGIN { printf (r < 1 ? "%.2f" : "%.1f"), r }')%/min${reset}"
+        # At this pace, when does it run out (only if before the reset)?
+        local mins; mins=$(awk -v l="$left" -v r="$r" 'BEGIN { printf "%d", l / r }')
+        if [ "$at" != "-" ] && [ $((now + mins * 60)) -lt "$at" ]; then
+            eta=" ${red}· runs out in $(until_text $((now + mins * 60))) at this pace${reset}"
+        fi
+    fi
+    local resets=""
+    [ "$at" != "-" ] && resets=" ${dim}· resets in $(until_text "$at")${reset}"
+    printf '%s %s %s%% used %s· %s%% left%s%s · %s%s\n' \
+        "$label" "$(bar "$used_i")" "$used_i" "$dim" "$left" "$reset" "$resets" "$speed" "$eta"
+}
+
+line "${lav}☾ 5-hour${reset}" "$five" "$five_at" "$(rate 2)"
+line "${lav}☾ Weekly${reset}" "$week" "$week_at" "$(rate 3)"

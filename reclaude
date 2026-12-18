@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# #1 Skids ReClaude: Claude Code in a light terminal window, instead of the
+# Claude desktop app's ~1.4 GB browser engine. This script only picks a
+# terminal and starts Claude Code in it, then exits: it adds nothing to memory.
+set -euo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/skids-reclaude"
+CONF="$CONF_DIR/config"
+CLASS="ReClaude"
+TITLE="#1 Skids ReClaude"
+
+if [ ! -f "$CONF" ]; then
+    mkdir -p "$CONF_DIR"
+    cat > "$CONF" <<'EOF'
+# #1 Skids ReClaude settings
+#
+# Folder Claude starts in (your Roblox project, for example). ~ is your home.
+folder = ~
+# Terminal: auto | alacritty | foot | kitty  (auto picks the lightest installed)
+terminal = auto
+# Font size in the window
+font_size = 11
+# Usage bar under the prompt: 5-hour and weekly limits, refreshed every minute
+usage_bar = 1
+EOF
+fi
+
+setting() { # key default
+    local v
+    v="$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\([^#]*\).*/\1/p" "$CONF" | tail -n1 | sed 's/[[:space:]]*$//')"
+    echo "${v:-$2}"
+}
+
+notify() { command -v notify-send >/dev/null && notify-send -a "$TITLE" -i skids-reclaude "$TITLE" "$1" || true; echo "$1" >&2; }
+
+# Claude Code: the copy the Claude desktop app keeps up to date (newest
+# version folder), or a standalone install on PATH.
+find_claude() {
+    local best
+    best="$(ls -d "$HOME"/.config/Claude/claude-code/*/*/claude 2>/dev/null | sort -V | tail -n1 || true)"
+    if [ -n "$best" ] && [ -x "$best" ]; then echo "$best"; return; fi
+    command -v claude 2>/dev/null || true
+}
+
+claude_bin="$(find_claude)"
+if [ -z "$claude_bin" ]; then
+    notify "Claude Code isn't installed. Install the Claude desktop app once, or Claude Code from https://claude.com/claude-code"
+    exit 1
+fi
+
+folder="$(setting folder "~")"
+folder="${folder/#\~/$HOME}"
+[ -d "$folder" ] || folder="$HOME"
+size="$(setting font_size 11)"
+case "$size" in ''|*[!0-9.]*) size=11 ;; esac
+
+term="$(setting terminal auto)"
+if [ "$term" = auto ]; then
+    for t in foot alacritty kitty; do command -v "$t" >/dev/null && { term="$t"; break; }; done
+fi
+
+# Everything after the options goes to Claude Code (e.g. --continue).
+cmd=("$claude_bin")
+# The usage bar is passed with --settings, so it only applies inside ReClaude
+# and your own Claude settings stay untouched.
+usage="$(dirname "$(readlink -f "$0")")/reclaude-usage"
+if [ "$(setting usage_bar 1)" = 1 ] && [ -x "$usage" ] && command -v jq >/dev/null; then
+    cmd+=(--settings "{\"statusLine\":{\"type\":\"command\",\"command\":\"$usage\",\"refreshInterval\":60}}")
+fi
+cmd+=("$@")
+case "$term" in
+    foot)
+        exec foot --app-id="$CLASS" --title="$TITLE" --working-directory="$folder" \
+            --font="monospace:size=$size" "${cmd[@]}" ;;
+    alacritty)
+        exec alacritty --class "$CLASS" --title "$TITLE" --working-directory "$folder" \
+            -o "font.size=$size" -o "window.dynamic_title=false" -e "${cmd[@]}" ;;
+    kitty)
+        # --single-instance off and no remote control: one small process per window.
+        exec kitty --class "$CLASS" --title "$TITLE" --directory "$folder" \
+            -o "font_size=$size" -o "allow_remote_control=no" "${cmd[@]}" ;;
+    *)
+        notify "No supported terminal found. Install alacritty or foot."
+        exit 1 ;;
+esac
